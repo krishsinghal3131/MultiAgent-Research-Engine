@@ -1,0 +1,168 @@
+import os
+import requests
+from bs4 import BeautifulSoup
+from dotenv import load_dotenv
+from tavily import TavilyClient
+from rich import print
+
+# LangChain Imports
+from langchain.tools import tool
+from langchain_openai import ChatOpenAI
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.output_parsers import StrOutputParser
+from langgraph.prebuilt import create_react_agent
+
+# .env file se keys load karne ke liye
+load_dotenv()
+
+# =====================================================================
+# SECTION 1: TOOLS SETUP (Hathiyar)
+# =====================================================================
+
+# Tavily search engine client setup
+tavily = TavilyClient(api_key=os.getenv("TAVILY_API_KEY"))
+
+@tool
+def web_search(query: str) -> str:
+    """Search the web for recent and reliable information on a topic. Returns Titles, URLs and snippets."""
+    results = tavily.search(query=query, max_results=5)
+    out = []
+    for r in results['results']:
+        out.append(
+            f"Title: {r['title']}\nURL: {r['url']}\nSnippet: {r['content'][:300]}\n"
+        )
+    return "\n----\n".join(out)
+
+@tool
+def scrape_url(url: str) -> str:
+    """Scrape and return clean text content from a given URL for deeper reading."""
+    try:
+        resp = requests.get(url, timeout=8, headers={"User-Agent": "Mozilla/5.0"})
+        soup = BeautifulSoup(resp.text, "html.parser")
+        # Bekar ka kachra tags hatane ke liye
+        for tag in soup(["script", "style", "nav", "footer"]):
+            tag.decompose()
+        return soup.get_text(separator=" ", strip=True)[:3000]
+    except Exception as e:
+        return f"Could not scrape URL: {str(e)}"
+
+
+# =====================================================================
+# SECTION 2: AGENTS & CHAINS SETUP (Dimaag)
+# =====================================================================
+
+# Main LLM Config
+llm = ChatOpenAI(model="gpt-4o-mini", temperature=0)
+
+# 1st Agent: Links aur insights dhoondhne waala internet expert
+def build_search_agent():
+    return create_react_agent(
+        model=llm,
+        tools=[web_search]
+    )
+
+# 2nd Agent: Website ke andar ka deep raw text nikalne waala scraper
+def build_reader_agent():
+    return create_react_agent(
+        model=llm,
+        tools=[scrape_url]
+    )
+
+# Writer Chain: Data lekar structured report likhne waala writer
+writer_prompt = ChatPromptTemplate.from_messages([
+    ("system", "You are an expert research writer. Write clear, structured and insightful reports."),
+    ("human", """Write a detailed research report on the topic below.
+
+Topic: {topic}
+
+Research Gathered:
+{research}
+
+Structure the report as:
+- Introduction
+- Key Findings (minimum 3 well-explained points)
+- Conclusion
+- Sources (list all URLs found in the research)
+
+Be detailed, factual and professional."""),
+])
+writer_chain = writer_prompt | llm | StrOutputParser()
+
+# Critic Chain: Galti nikaal kar grading dene waala strict checker
+critic_prompt = ChatPromptTemplate.from_messages([
+    ("system", "You are a sharp and constructive research critic. Be honest and specific."),
+    ("human", """Review the research report below and evaluate it strictly.
+
+Report:
+{report}
+
+Respond in this exact format:
+
+Score: X/10
+
+Strengths:
+- ...
+- ...
+
+Areas to Improve:
+- ...
+- ...
+
+One line verdict:
+..."""),
+])
+critic_chain = critic_prompt | llm | StrOutputParser()
+
+
+# =====================================================================
+# SECTION 3: PIPELINE EXECUTION (Main Switch)
+# =====================================================================
+
+def run_research_pipeline(topic: str):
+    print(f"\n[bold cyan]=========================================[/bold cyan]")
+    print(f"[bold white]Step 1 - Search Agent is working...[/bold white]")
+    print(f"[bold cyan]=========================================[/bold cyan]")
+    search_agent = build_search_agent()
+    
+    # Internet par links aur snippets search karna
+    search_query = f"Find recent, reliable, and detailed information about: {topic}"
+    search_response = search_agent.invoke({"messages": [("user", search_query)]})
+    search_raw_text = search_response["messages"][-1].content
+    
+    print(f"\n[bold cyan]=========================================[/bold cyan]")
+    print(f"[bold white]Step 2 - Reader Agent is extracting deep text...[/bold white]")
+    print(f"[bold cyan]=========================================[/bold cyan]")
+    reader_agent = build_reader_agent()
+    
+    # Un links ke andar jaakar gahra data scrape karna
+    reader_query = f"Based on these initial results, deeply scrape and extract text from the best URLs to gather facts about {topic}:\n{search_raw_text}"
+    reader_response = reader_agent.invoke({"messages": [("user", reader_query)]})
+    deep_research_data = reader_response["messages"][-1].content
+    
+    print(f"\n[bold cyan]=========================================[/bold cyan]")
+    print(f"[bold white]Step 3 - Expert Writer is drafting the report...[/bold white]")
+    print(f"[bold cyan]=========================================[/bold cyan]")
+    # Report generate karna
+    report = writer_chain.invoke({"topic": topic, "research": deep_research_data})
+    
+    print(f"\n[bold cyan]=========================================[/bold cyan]")
+    print(f"[bold white]Step 4 - Critic is reviewing the report...[/bold white]")
+    print(f"[bold cyan]=========================================[/bold cyan]")
+    # Review aur score nikaalna
+    evaluation = critic_chain.invoke({"report": report})
+    
+    # Print Final Outputs
+    print("\n[bold green]📊 FINAL RESEARCH REPORT[/bold green]")
+    print("[green]--------------------------------------------------[/green]")
+    print(report)
+    print("\n[bold red]🧐 CRITIC REVIEW & SCORE[/bold red]")
+    print("[red]--------------------------------------------------[/red]")
+    print(evaluation)
+
+if __name__ == "__main__":
+    # User se input lena
+    topic_input = input("\nEnter a research topic : ")
+    if topic_input.strip():
+        run_research_pipeline(topic_input)
+    else:
+        print("[red]Topic cannot be empty![/red]")
